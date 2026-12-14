@@ -1,0 +1,81 @@
+name: Sync hongguo-player Release Assets
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: '即使当前仓库已存在该 Tag 的 Release，也强制覆盖同步'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  sync-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check latest upstream release
+        id: check_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_REPO="yangbin1322/hongguo-player"
+          TARGET_REPO="${{ github.repository }}"
+
+          LATEST_TAG=$(gh release view --repo "$UPSTREAM_REPO" --json tagName -q '.tagName')
+          echo "上游最新版本 Tag: $LATEST_TAG"
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "未能获取上游 Release Tag"
+            exit 1
+          fi
+
+          if [ "${{ github.event.inputs.force_sync }}" == "true" ] || ! gh release view "$LATEST_TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            echo "should_sync=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "目标仓库已存在 $LATEST_TAG，跳过同步。"
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download and publish release assets
+        if: steps.check_release.outputs.should_sync == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check_release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_REPO="yangbin1322/hongguo-player"
+          TARGET_REPO="${{ github.repository }}"
+          WORK_DIR="$(mktemp -d)"
+
+          gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir "$WORK_DIR/assets"
+          gh release view "$TAG" --repo "$UPSTREAM_REPO" --json body,name -q '{name: .name, body: .body}' > "$WORK_DIR/release.json"
+
+          RELEASE_TITLE=$(jq -r '.name // empty' "$WORK_DIR/release.json")
+          [ -z "$RELEASE_TITLE" ] && RELEASE_TITLE="$TAG"
+          jq -r '.body // ""' "$WORK_DIR/release.json" > "$WORK_DIR/notes.md"
+
+          gh release delete "$TAG" --repo "$TARGET_REPO" --yes 2>/dev/null || true
+
+          if ls -A "$WORK_DIR/assets" >/dev/null 2>&1; then
+            gh release create "$TAG" "$WORK_DIR/assets"/* \
+              --repo "$TARGET_REPO" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$WORK_DIR/notes.md"
+          else
+            gh release create "$TAG" \
+              --repo "$TARGET_REPO" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$WORK_DIR/notes.md"
+          fi
+
+          rm -rf "$WORK_DIR"
+          echo "✅ 已成功同步 $TAG 到 $TARGET_REPO"
