@@ -1,1 +1,120 @@
 
+name: Sync Release and Replace URLs
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: '强制重新同步并替换最新 Release（即使已存在）'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check latest release from upstream
+        id: check_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          UPSTREAM_REPO="MHSanaei/3x-ui"
+          TARGET_REPO="wenzi360/3x-ui"
+
+          LATEST_TAG=$(gh release view --repo "$UPSTREAM_REPO" --json tagName -q '.tagName')
+          echo "Upstream latest tag: $LATEST_TAG"
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "Failed to fetch upstream tag."
+            exit 1
+          fi
+
+          if [ "${{ github.event.inputs.force_sync }}" == "true" ] || ! gh release view "$LATEST_TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            echo "Proceeding to sync $LATEST_TAG..."
+            echo "should_sync=true" >> $GITHUB_OUTPUT
+            echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
+          else
+            echo "Release $LATEST_TAG already exists. Skip."
+            echo "should_sync=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Sync upstream code, replace URLs, and push
+        if: steps.check_release.outputs.should_sync == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check_release.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@://github.com"
+
+          gh repo clone MHSanaei/3x-ui /tmp/upstream_repo -- --branch "$TAG" --depth 1
+
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.github' -exec rm -rf {} +
+          find .github -mindepth 1 -maxdepth 1 ! -name 'workflows' -exec rm -rf {} + 2>/dev/null || true
+
+          rsync -a --exclude='.git' --exclude='.github/workflows' /tmp/upstream_repo/ ./
+
+          for file in install.sh update.sh x-ui.sh; do
+            if [ -f "$file" ]; then
+              sed -i 's|MHSanaei/3x-ui|wenzi360/3x-ui|gI' "$file"
+              sed -i 's|MHSanaei|wenzi360|gI' "$file"
+              echo "✅ 已替换: $file"
+            fi
+          done
+
+          echo "=== 检查替换后的链接 ==="
+          grep -rn "wenzi360/3x-ui" install.sh update.sh x-ui.sh
+
+          git add -A
+          git commit -m "chore: sync $TAG and replace URLs with wenzi360/3x-ui" || true
+          git tag -f "$TAG"
+          git push origin main --force
+          git push origin "$TAG" --force
+
+      - name: Sync Release assets and patch archives
+        if: steps.check_release.outputs.should_sync == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check_release.outputs.tag }}
+        run: |
+          mkdir -p release_assets
+          cd release_assets
+
+          gh release download "$TAG" --repo MHSanaei/3x-ui
+
+          for archive in *.tar.gz; do
+            if [ -f "$archive" ]; then
+              mkdir -p tmp_extract
+              tar -xzf "$archive" -C tmp_extract
+              find tmp_extract -type f -name "*.sh" -exec sed -i 's|MHSanaei/3x-ui|wenzi360/3x-ui|gI' {} +
+              find tmp_extract -type f -name "*.sh" -exec sed -i 's|MHSanaei|wenzi360|gI' {} +
+              rm -f "$archive"
+              (cd tmp_extract && tar -czf "../$archive" *)
+              rm -rf tmp_extract
+
+              if [ -f "${archive}.sha256" ]; then
+                sha256sum "$archive" > "${archive}.sha256"
+              fi
+            fi
+          done
+
+          # 将更新日志保存到上一级目录，避免混入当前目录的附件中
+          gh release view "$TAG" --repo MHSanaei/3x-ui --json body -q '.body' > ../release_notes.md
+
+          gh release delete "$TAG" --repo wenzi360/3x-ui --yes 2>/dev/null || true
+
+          gh release create "$TAG" * \
+            --repo wenzi360/3x-ui \
+            --title "$TAG" \
+            --notes-file ../release_notes.md
